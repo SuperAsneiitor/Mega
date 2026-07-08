@@ -181,6 +181,44 @@ def timing_sense(table: TruthTable, output_name: str, input_name: str) -> str | 
     return "non_unate"
 
 
+def unaffected_outputs(table: TruthTable) -> dict[str, list[str]]:
+    """找出每个输入 pin 不影响哪些输出 pin。
+
+    对每个输入 pin，翻转其值（保持其他输入不变），如果某个输出 pin
+    在所有翻转中都不变化，则该输出 pin 不受此输入影响。
+
+    Returns:
+        ``{input_name: [unaffected_output_names]}``
+    """
+    input_names = [port.name for port in table.inputs]
+    output_names = [port.name for port in table.outputs]
+
+    # 按输入组合索引，便于快速查找配对行
+    by_inputs: dict[tuple[str, ...], dict[str, str]] = {
+        tuple(row_inputs[name] for name in input_names): row_outputs
+        for row_inputs, row_outputs in table.rows
+    }
+
+    result: dict[str, list[str]] = {}
+    for i, in_name in enumerate(input_names):
+        # 记录哪些输出被该输入影响
+        affected: set[str] = set()
+        for bits, outputs in by_inputs.items():
+            if bits[i] != "0":
+                continue
+            pair = list(bits)
+            pair[i] = "1"
+            other_outputs = by_inputs.get(tuple(pair))
+            if other_outputs is None:
+                continue
+            for out_name in output_names:
+                if outputs[out_name] != other_outputs[out_name]:
+                    affected.add(out_name)
+        result[in_name] = [o for o in output_names if o not in affected]
+
+    return result
+
+
 def functions_from_truth_table(table: TruthTable) -> dict[str, str]:
     """Derive a minimized Liberty function string for each output in *table*."""
     input_names = [port.name for port in table.inputs]

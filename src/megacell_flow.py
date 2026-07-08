@@ -23,7 +23,7 @@ from parsers.verilog_parser import (
 )
 from engines.simulator import run_simulation
 from engines.truth_table import parse_truth_table, write_truth_table_csv, TruthTable
-from engines.logic_minimizer import functions_from_truth_table, timing_sense
+from engines.logic_minimizer import functions_from_truth_table, timing_sense, unaffected_outputs
 from engines.cell_library import (
     build_cell_library, load_cell_library,
     lookup_cell_area, save_cell_library,
@@ -80,6 +80,43 @@ def _write_outputs(work_dir: Path, cell_name: str, inputs: list[str],
     return out
 
 
+def _write_pin_info(work_dir: Path, cell_name: str, inputs: list[str],
+                    outputs: list[str], functions: dict[str, str],
+                    table: TruthTable) -> tuple[Path, dict]:
+    """Write pin_info.json and return (path, pin_info_dict)."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    # Timing sense for each output pin's input dependencies
+    timing_arcs: dict[str, dict[str, str]] = {}
+    for out_name in outputs:
+        timing_arcs[out_name] = {}
+        for in_name in inputs:
+            sense = timing_sense(table, out_name, in_name)
+            if sense is not None:
+                timing_arcs[out_name][in_name] = sense
+
+    # Unaffected outputs per input
+    unaffected = unaffected_outputs(table)
+
+    pin_info = {
+        "cell": cell_name,
+        "input_pins": inputs,
+        "output_pins": [
+            {
+                "name": out_name,
+                "function": functions.get(out_name, ""),
+                "timing_sense": timing_arcs.get(out_name, {}),
+            }
+            for out_name in outputs
+        ],
+        "input_unaffected_outputs": unaffected,
+    }
+
+    out_path = work_dir / f"{cell_name}.pin_info.json"
+    out_path.write_text(json.dumps(pin_info, indent=2) + "\n")
+    return out_path, pin_info
+
+
 # ====================================================================
 # 子命令: build-lib
 # ====================================================================
@@ -134,6 +171,17 @@ def cmd_sim(args: argparse.Namespace) -> None:
     for name, func in functions.items():
         print(f"  {name} = {func}")
 
+    # 5. Pin info JSON + 输入-输出独立性分析
+    pin_info_path, pin_info = _write_pin_info(
+        args.work_dir, module.name, in_names, out_names, functions, table)
+    print(f"\nPin Info   : {pin_info_path}")
+    print(f"输入 pin 不影响输出 pin 的关系:")
+    for in_name, out_list in pin_info["input_unaffected_outputs"].items():
+        if out_list:
+            print(f"  {in_name} 不影响: {', '.join(out_list)}")
+        else:
+            print(f"  {in_name} 影响所有输出")
+
 
 # ====================================================================
 # 子命令: derive
@@ -179,6 +227,17 @@ def cmd_derive(args: argparse.Namespace) -> None:
     print(f"Liberty    : {out}")
     for name, func in functions.items():
         print(f"  {name} = {func}")
+
+    # 5. Pin info JSON + 输入-输出独立性分析
+    pin_info_path, pin_info = _write_pin_info(
+        args.work_dir, module.name, in_names, out_names, functions, table)
+    print(f"\nPin Info   : {pin_info_path}")
+    print(f"输入 pin 不影响输出 pin 的关系:")
+    for in_name, out_list in pin_info["input_unaffected_outputs"].items():
+        if out_list:
+            print(f"  {in_name} 不影响: {', '.join(out_list)}")
+        else:
+            print(f"  {in_name} 影响所有输出")
 
 
 # ====================================================================
