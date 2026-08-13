@@ -38,24 +38,12 @@ def display_args(ports: list[Port]) -> str:
 # Main generator
 # ---------------------------------------------------------------------------
 
+MARKER_PREFIX = "MEGACELL_BEGIN "
+"""Prefix of the per-cell marker line printed before each cell's table."""
 
-def generate_testbench(module: ModuleInfo, delay: int = 1, max_vectors: int = 1_000_000) -> str:
-    """Generate a self-checking exhaustive testbench for *module*.
 
-    Parameters
-    ----------
-    module : ModuleInfo
-        The parsed top module.
-    delay : int
-        Simulation time units to wait after each input vector.
-    max_vectors : int
-        Safety limit on the number of generated vectors.
-
-    Returns
-    -------
-    str
-        Complete Verilog testbench source.
-    """
+def _cell_vector_count(module: ModuleInfo, max_vectors: int) -> int:
+    """Number of exhaustive input vectors for *module* (validated)."""
     ordered_ports = [module.ports[name] for name in module.port_order if name in module.ports]
     inputs = [port for port in ordered_ports if port.direction == "input"]
     outputs = [port for port in ordered_ports if port.direction == "output"]
@@ -72,6 +60,25 @@ def generate_testbench(module: ModuleInfo, delay: int = 1, max_vectors: int = 1_
             f"{module.name} has {total_input_bits} input bits, requiring {vector_count} "
             f"vectors. Increase --max-vectors if this is expected."
         )
+    return vector_count
+
+
+def _generate_cell_tb_lines(
+    module: ModuleInfo, start_time: int, delay: int = 1, max_vectors: int = 1_000_000
+) -> list[str]:
+    """Lines for one ``module tb_<name>; ... endmodule`` block.
+
+    Stimulus starts at *start_time* (staggered so concurrent cells never
+    interleave their ``$display`` rows), then prints a ``MEGACELL_BEGIN
+    <name>`` marker, the header, and one row per vector.  No ``$dumpfile``/
+    ``$finish`` — the merged wrapper owns those.
+    """
+    ordered_ports = [module.ports[name] for name in module.port_order if name in module.ports]
+    inputs = [port for port in ordered_ports if port.direction == "input"]
+    outputs = [port for port in ordered_ports if port.direction == "output"]
+
+    total_input_bits = vector_width(inputs)
+    vector_count = _cell_vector_count(module, max_vectors)
 
     input_concat = format_concat(inputs)
     dut_ports = "\n".join(f"        .{port.name}({port.name})," for port in ordered_ports)
@@ -84,8 +91,6 @@ def generate_testbench(module: ModuleInfo, delay: int = 1, max_vectors: int = 1_
     )
 
     lines: list[str] = [
-        "`timescale 1ns/10ps",
-        "",
         f"module tb_{module.name};",
     ]
     lines.extend(decl_line("reg", port) for port in inputs)
@@ -100,7 +105,8 @@ def generate_testbench(module: ModuleInfo, delay: int = 1, max_vectors: int = 1_
             "    );",
             "",
             "    initial begin",
-            f'        $dumpfile("{module.name}.vcd");',
+            f"        #{start_time};",
+            f'        $display("{MARKER_PREFIX}{module.name}");',
             f"        $dumpvars(0, tb_{module.name});",
             f'        $display("{input_names} | {output_names}");',
             f"        for (vector = 0; vector < {vector_count}; vector = vector + 1) begin",
@@ -108,13 +114,77 @@ def generate_testbench(module: ModuleInfo, delay: int = 1, max_vectors: int = 1_
             f"            #{delay};",
             f'            $display("{row_fmt}", {row_display_args});',
             "        end",
-            "        $finish;",
             "    end",
             "endmodule",
-            "",
         ]
     )
+    return lines
+
+
+def generate_merged_testbench(
+    modules: list[ModuleInfo], delay: int = 1, max_vectors: int = 1_000_000
+) -> str:
+    """Generate ONE testbench file for all *modules*.
+
+    Each cell gets its own ``tb_<name>`` module (module-scoped signals, so
+    duplicate port names across cells are legal).  Cell stimulus is staggered:
+    cell *i* starts after cell *i-1*'s last row plus a margin, so concurrent
+    ``initial`` blocks never interleave ``$display`` rows — output order is
+    deterministic regardless of how the simulator schedules time-0 events.
+
+    A leading ``tb_finish`` watchdog issues ``$finish`` after the last cell's
+    last row plus a margin.  VCD dumping uses iverilog's default ``dump.vcd``
+    (no ``$dumpfile`` call, which iverilog only honors once anyway).
+    """
+    if not modules:
+        raise ValueError("generate_merged_testbench requires at least one module.")
+
+    margin = max(10 * delay, 10)
+    starts: list[int] = []
+    start = 0
+    for module in modules:
+        starts.append(start)
+        start += _cell_vector_count(module, max_vectors) * delay + margin
+    finish_time = start  # 最后一行 $display 之后再留一个 margin
+
+    lines: list[str] = [
+        "`timescale 1ns/10ps",
+        "",
+        "module tb_finish;",
+        "    initial begin",
+        f"        #{finish_time} $finish;",
+        "    end",
+        "endmodule",
+        "",
+    ]
+    for module, start_time in zip(modules, starts):
+        body = "\n".join(
+            _generate_cell_tb_lines(module, start_time, delay=delay, max_vectors=max_vectors)
+        )
+        lines.extend([body, ""])
     return "\n".join(lines)
+
+
+def generate_testbench(module: ModuleInfo, delay: int = 1, max_vectors: int = 1_000_000) -> str:
+    """Generate an exhaustive testbench for a single *module*.
+
+    Convenience wrapper around :func:`generate_merged_testbench`.
+
+    Parameters
+    ----------
+    module : ModuleInfo
+        The parsed top module.
+    delay : int
+        Simulation time units to wait after each input vector.
+    max_vectors : int
+        Safety limit on the number of generated vectors.
+
+    Returns
+    -------
+    str
+        Complete Verilog testbench source.
+    """
+    return generate_merged_testbench([module], delay=delay, max_vectors=max_vectors)
 
 
 # ---------------------------------------------------------------------------

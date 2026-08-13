@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from parsers.verilog_parser import ModuleInfo
-from generators.testbench_generator import generate_testbench
+from generators.testbench_generator import generate_merged_testbench
 
 
 # ---------------------------------------------------------------------------
@@ -88,20 +88,21 @@ class _TemplateValues:
 
 
 def _make_template_values(
-    netlist: Path,
+    netlists: list[Path],
     tb_path: Path,
     sim_path: Path,
     work_dir: Path,
     stdcell_verilog: list[Path],
 ) -> _TemplateValues:
     stdcell_sources = _shlex_join([str(p) for p in stdcell_verilog])
+    netlist_sources = _shlex_join([str(p) for p in netlists])
     sources = " ".join(
-        [stdcell_sources, shlex.quote(str(netlist)), shlex.quote(str(tb_path))]
+        [stdcell_sources, netlist_sources, shlex.quote(str(tb_path))]
     ).strip()
     return _TemplateValues(
         stdcell_sources=stdcell_sources,
         sources=sources,
-        netlist=shlex.quote(str(netlist)),
+        netlist=netlist_sources,
         tb=shlex.quote(str(tb_path)),
         simv=shlex.quote(str(sim_path)),
         work_dir=shlex.quote(str(work_dir)),
@@ -127,7 +128,7 @@ def run_shell_template(template: str, values: _TemplateValues) -> subprocess.Com
 
 
 def _run_iverilog(
-    netlist: Path,
+    netlists: list[Path],
     tb_path: Path,
     sim_path: Path,
     work_dir: Path,
@@ -138,7 +139,7 @@ def _run_iverilog(
     compile_cmd = [
         iverilog_bin,
         *[str(p) for p in stdcell_verilog],
-        str(netlist),
+        *[str(p) for p in netlists],
         str(tb_path),
         "-o",
         str(sim_path),
@@ -149,14 +150,14 @@ def _run_iverilog(
 
 
 def _run_vcs(
-    netlist: Path,
+    netlists: list[Path],
     tb_path: Path,
     sim_path: Path,
     work_dir: Path,
     stdcell_verilog: list[Path],
     vcs_bin: str,
 ) -> str:
-    sources = [str(p) for p in stdcell_verilog] + [str(netlist), str(tb_path)]
+    sources = [str(p) for p in stdcell_verilog] + [str(p) for p in netlists] + [str(tb_path)]
     compile_cmd = [vcs_bin, "-full64", "-sverilog", *sources, "-o", str(sim_path)]
     subprocess.run(compile_cmd, check=True, text=True, capture_output=True)
     result = subprocess.run([str(sim_path)], check=True, text=True, capture_output=True)
@@ -164,7 +165,7 @@ def _run_vcs(
 
 
 def _run_custom(
-    netlist: Path,
+    netlists: list[Path],
     tb_path: Path,
     sim_path: Path,
     work_dir: Path,
@@ -172,7 +173,7 @@ def _run_custom(
     compile_cmd_template: str | None,
     run_cmd_template: str,
 ) -> str:
-    values = _make_template_values(netlist, tb_path, sim_path, work_dir, stdcell_verilog)
+    values = _make_template_values(netlists, tb_path, sim_path, work_dir, stdcell_verilog)
     if compile_cmd_template:
         run_shell_template(compile_cmd_template, values)
     result = run_shell_template(run_cmd_template, values)
@@ -182,6 +183,50 @@ def _run_custom(
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
+
+
+def run_simulations(
+    modules: list[ModuleInfo],
+    netlists: list[Path],
+    stdcell_verilog: list[Path],
+    work_dir: Path,
+    *,
+    delay: int = 1,
+    max_vectors: int = 1_000_000,
+    simulator: str = "iverilog",
+    iverilog_bin: str = "iverilog",
+    vvp_bin: str = "vvp",
+    vcs_bin: str = "vcs",
+    compile_cmd_template: str | None = None,
+    run_cmd_template: str | None = None,
+) -> str:
+    """Compile and run ONE merged gate-level simulation for *modules*.
+
+    All netlists and a single merged testbench (``tb_merged.v``) are compiled
+    and simulated in one run.  Returns the simulation stdout — split into
+    per-cell segments on the ``MEGACELL_BEGIN`` markers by the caller.
+    """
+    work_dir.mkdir(parents=True, exist_ok=True)
+    tb_path = work_dir / "tb_merged.v"
+    sim_path = work_dir / "merged.simv"
+    tb_path.write_text(
+        generate_merged_testbench(modules, delay=delay, max_vectors=max_vectors)
+    )
+
+    if simulator == "iverilog":
+        return _run_iverilog(netlists, tb_path, sim_path, work_dir, stdcell_verilog,
+                             iverilog_bin, vvp_bin)
+
+    if simulator == "vcs":
+        return _run_vcs(netlists, tb_path, sim_path, work_dir, stdcell_verilog, vcs_bin)
+
+    if simulator == "custom":
+        if not run_cmd_template:
+            raise ValueError("--run-cmd-template is required when --simulator custom is used.")
+        return _run_custom(netlists, tb_path, sim_path, work_dir, stdcell_verilog,
+                           compile_cmd_template, run_cmd_template)
+
+    raise ValueError(f"Unsupported simulator '{simulator}'. Use 'iverilog', 'vcs', or 'custom'.")
 
 
 def run_simulation(
@@ -199,29 +244,26 @@ def run_simulation(
     compile_cmd_template: str | None = None,
     run_cmd_template: str | None = None,
 ) -> str:
-    """Compile and run gate-level simulation for *module*.
+    """Compile and run gate-level simulation for a single *module*.
+
+    Compatibility wrapper around :func:`run_simulations`.
 
     Returns
     -------
     str
         The simulation stdout (used to parse the truth table).
     """
-    work_dir.mkdir(parents=True, exist_ok=True)
-    tb_path = work_dir / f"tb_{module.name}.v"
-    sim_path = work_dir / f"{module.name}.simv"
-    tb_path.write_text(generate_testbench(module, delay=delay, max_vectors=max_vectors))
-
-    if simulator == "iverilog":
-        return _run_iverilog(netlist, tb_path, sim_path, work_dir, stdcell_verilog,
-                             iverilog_bin, vvp_bin)
-
-    if simulator == "vcs":
-        return _run_vcs(netlist, tb_path, sim_path, work_dir, stdcell_verilog, vcs_bin)
-
-    if simulator == "custom":
-        if not run_cmd_template:
-            raise ValueError("--run-cmd-template is required when --simulator custom is used.")
-        return _run_custom(netlist, tb_path, sim_path, work_dir, stdcell_verilog,
-                           compile_cmd_template, run_cmd_template)
-
-    raise ValueError(f"Unsupported simulator '{simulator}'. Use 'iverilog', 'vcs', or 'custom'.")
+    return run_simulations(
+        [module],
+        [netlist],
+        stdcell_verilog,
+        work_dir,
+        delay=delay,
+        max_vectors=max_vectors,
+        simulator=simulator,
+        iverilog_bin=iverilog_bin,
+        vvp_bin=vvp_bin,
+        vcs_bin=vcs_bin,
+        compile_cmd_template=compile_cmd_template,
+        run_cmd_template=run_cmd_template,
+    )

@@ -11,12 +11,17 @@
 ```
 
 ```bash
-./run_sim.sh <netlist> "<stdcell1.v stdcell2.v ...>" [top] [work_dir]
+./run_sim.sh "<netlist1.v netlist2.v ...>" "<stdcell1.v stdcell2.v ...>" [top] [work_dir]
 
-# 示例
+# 示例（单个 MegaCell）
 ./run_sim.sh demo/input/megacell_simple.v \
   "demo/input/asap7sc7p5t/Verilog/asap7sc7p5t_SIMPLE_RVT_TT_201020.v demo/input/asap7sc7p5t/Verilog/asap7sc7p5t_INVBUF_RVT_TT_201020.v" \
   MegaCell_simple
+
+# 示例（多个 MegaCell 合并为一个 testbench，一次仿真输出全部结果；此时不可用 top）
+./run_sim.sh "demo/input/megacell_simple.v demo/input/megacell_mimo.v" \
+  "demo/input/asap7sc7p5t/Verilog/asap7sc7p5t_SIMPLE_RVT_TT_201020.v demo/input/asap7sc7p5t/Verilog/asap7sc7p5t_INVBUF_RVT_TT_201020.v" \
+  "" build/sim_merged
 ```
 
 ### B. 推导路径（无需仿真器）
@@ -68,10 +73,12 @@ demo/
 
 ## 生成产物
 
-- `tb_<cell>.v` — 穷举测试平台
+- `tb_merged.v` / `merged.simv` — 合并测试平台与仿真可执行文件（所有 cell 共用，一次编译运行）
+- `dump.vcd` — 波形（iverilog 默认文件名，仅调试用，不被流程读取）
 - `<cell>.truth.csv` — 真值表
 - `<cell>.template.lib` — Liberty 模板
-- `<cell>.sim.log` — 仿真日志（仅仿真路径）
+- `<cell>.sim.log` — 仿真日志（仅仿真路径，含该 cell 的 header 与真值表行）
+- `<cell>.pin_info.json` — pin 信息与输入-输出独立性分析
 
 ## 限制
 
@@ -104,14 +111,14 @@ demo/
 
 数据流向（仿真路径）:
 ```
-megacell.v + stdcell.v
+megacell1.v + megacell2.v + ... + stdcell.v
   → verilog_parser.py (parse_modules, parse_instances)
-    → testbench_generator.py (generate_testbench)
-      → simulator.py (run_simulation → iverilog)
-        → truth_table.py (parse_truth_table)
+    → testbench_generator.py (generate_merged_testbench)
+      → simulator.py (run_simulations → iverilog)
+        → truth_table.py (split_sim_segments + parse_truth_table)
           → logic_minimizer.py (minimize_minterms, cubes_to_liberty)
             → liberty_writer.py (generate_lib_template)
-              → .template.lib + .truth.csv
+              → .template.lib + .truth.csv（逐 cell）
 ```
 
 数据流向（推导路径）:
@@ -135,7 +142,7 @@ megacell.v + cell_lib.json
 
 ### 1. 更换仿真器（iverilog → VCS → 自定义）
 
-仿真器选择在 `src/engines/simulator.py:187` 的 `run_simulation()` 函数中，通过 `simulator` 参数控制。
+仿真器选择在 `src/engines/simulator.py:188` 的 `run_simulations()` 函数中，通过 `simulator` 参数控制（`run_simulation()` 是其单 cell 兼容封装）。
 
 **内置后端**:
 | simulator 值 | 后端函数 | 覆盖参数 |
@@ -150,7 +157,7 @@ megacell.v + cell_lib.json
 
 ```python
 def _run_xcelium(
-    netlist: Path,
+    netlists: list[Path],
     tb_path: Path,
     sim_path: Path,
     work_dir: Path,
@@ -161,7 +168,7 @@ def _run_xcelium(
     cmd = [
         xrun_bin,
         *[str(p) for p in stdcell_verilog],
-        str(netlist),
+        *[str(p) for p in netlists],
         str(tb_path),
         "-o", str(sim_path),
         "-q",
@@ -171,11 +178,11 @@ def _run_xcelium(
     return result.stdout
 ```
 
-步骤 2：在 `run_simulation()` 分发逻辑中添加分支（`src/engines/simulator.py:214` 附近）:
+步骤 2：在 `run_simulations()` 分发逻辑中添加分支（`src/engines/simulator.py:216` 附近）:
 
 ```python
 if simulator == "xcelium":
-    return _run_xcelium(netlist, tb_path, sim_path, work_dir, stdcell_verilog, xrun_bin)
+    return _run_xcelium(netlists, tb_path, sim_path, work_dir, stdcell_verilog, xrun_bin)
 ```
 
 步骤 3：在 `src/megacell_flow.py` 的 `cmd_sim()` 中暴露新参数:
@@ -184,19 +191,19 @@ if simulator == "xcelium":
 p_sim.add_argument("--xrun-bin", default="xrun", help="Xcelium binary")
 ```
 
-步骤 4：传递给 `run_simulation()` 调用:
+步骤 4：传递给 `run_simulations()` 调用:
 
 ```python
-sim_out = run_simulation(
-    module=module, netlist=args.netlist, stdcell_verilog=verilog_files,
-    work_dir=args.work_dir, simulator="xcelium",
-    xrun_bin=args.xrun_bin,
+sim_out = run_simulations(
+    modules=[cell[0] for cell in cells], netlists=args.netlist,
+    stdcell_verilog=args.stdcell_list, work_dir=args.work_dir,
+    simulator="xcelium", xrun_bin=args.xrun_bin,
 )
 ```
 
 ### 2. 修改测试平台生成逻辑
 
-测试平台由 `src/generators/testbench_generator.py:42` 的 `generate_testbench()` 函数生成。
+测试平台由 `src/generators/testbench_generator.py:124` 的 `generate_merged_testbench()` 函数生成（`generate_testbench()` 是其单 cell 兼容封装）。每个 cell 生成一个 `tb_<name>` 模块，激励按 cell 依次错开启动时刻，`tb_finish` watchdog 在最后一个 cell 结束后 `$finish`；各 cell 用 `MEGACELL_BEGIN <name>` 标记行分段。
 
 **关键参数**:
 | 参数 | 默认值 | 含义 |
@@ -207,13 +214,13 @@ sim_out = run_simulation(
 **修改方向**:
 
 - **改变激励格式**: 编辑 `display_format()` / `display_args()` 函数（第 27-34 行）。注意 `parse_truth_table()` 依赖 `"%b %b | %b %b"` 的输出格式。
-- **添加延时模型**: 在 `generate_testbench()` 中修改 `#{delay}` 行（第 108 行），可改为 `#(delay/2)` + `#(delay/2)` 分两段测量。
-- **支持非穷举仿真**: 替换 `for (vector = 0; ...)` 循环（第 106 行）为读取文件或随机向量。
+- **添加延时模型**: 在 `_generate_cell_tb_lines()` 中修改 `#{delay}` 行，可改为 `#(delay/2)` + `#(delay/2)` 分两段测量。
+- **支持非穷举仿真**: 替换 `_generate_cell_tb_lines()` 中 `for (vector = 0; ...)` 循环为读取文件或随机向量。
 
 **示例 — 改为随机采样仿真**:
 
 ```python
-# 在 generate_testbench() 中替换循环体
+# 在 _generate_cell_tb_lines() 中替换循环体
 lines.extend([
     "        repeat (10000) begin",
     f"            {{{input_concat}}} = $random;",
@@ -223,17 +230,18 @@ lines.extend([
 ])
 ```
 
-> **重要**: 如果修改了 `$display` 输出格式，必须同步修改 `src/engines/truth_table.py:30` 的 `parse_truth_table()` 函数，使其能正确解析新格式。
+> **重要**: 如果修改了 `$display` 输出格式，必须同步修改 `src/engines/truth_table.py:55` 的 `parse_truth_table()` 函数，使其能正确解析新格式。
 
 ### 3. 真值表解析
 
 `src/engines/truth_table.py` 负责从仿真 stdout 解析真值表。
 
-`parse_truth_table()` 第 30 行扫描仿真输出中的 header 行（如 `"A B C | Y Z"`），然后逐行解析为 `{input_name: "0"/"1"}` 的映射。
+合并仿真时先由 `split_sim_segments()`（第 31 行）按 `MEGACELL_BEGIN <name>` 标记行切分 stdout 为逐 cell 分段，再由 `parse_truth_table()`（第 55 行）扫描各分段中的 header 行（如 `"A B C | Y Z"`），逐行解析为 `{input_name: "0"/"1"}` 的映射。
 
 如果要修改解析逻辑：
-- 修改 `expected_header` 的生成方式（第 47 行）
-- 修改行解析的分隔符和格式（第 56-62 行）
+- 修改 `expected_header` 的生成方式（第 72 行）
+- 修改行解析的分隔符和格式（第 81-87 行）
+- 修改分段标记时，需同步 `src/generators/testbench_generator.py:41` 的 `MARKER_PREFIX`
 
 ---
 
@@ -407,6 +415,11 @@ def minimize_minterms(minterms: list[int], width: int) -> list[str]:
 ./run_sim.sh demo/input/megacell_simple.v \
     "demo/input/asap7sc7p5t/Verilog/asap7sc7p5t_SIMPLE_RVT_TT_201020.v demo/input/asap7sc7p5t/Verilog/asap7sc7p5t_INVBUF_RVT_TT_201020.v" \
     MegaCell_simple build/test_sim
+
+# 2b. 仿真路径（多个 MegaCell 合并为一个 testbench，一次仿真输出全部结果）
+./run_sim.sh "demo/input/megacell_simple.v demo/input/megacell_mimo.v" \
+    "demo/input/asap7sc7p5t/Verilog/asap7sc7p5t_SIMPLE_RVT_TT_201020.v demo/input/asap7sc7p5t/Verilog/asap7sc7p5t_INVBUF_RVT_TT_201020.v" \
+    "" build/test_sim_merged
 
 # 3. 验证两条路径一致性
 diff build/test_derive/MegaCell_simple.truth.csv build/test_sim/MegaCell_simple.truth.csv

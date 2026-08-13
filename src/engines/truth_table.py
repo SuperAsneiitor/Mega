@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from parsers.verilog_parser import Port
+from generators.testbench_generator import MARKER_PREFIX
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,30 @@ class TruthTable:
 # ---------------------------------------------------------------------------
 # Parsing
 # ---------------------------------------------------------------------------
+
+
+def split_sim_segments(sim_output: str) -> dict[str, str]:
+    """Split merged simulation stdout into per-cell segments.
+
+    Each testbench module prints a ``MEGACELL_BEGIN <name>`` marker line
+    before its header.  Returns ``{module_name: segment_text}`` where each
+    segment contains the original lines between its marker and the next one
+    (marker line excluded).  Lines before the first marker are dropped.
+    """
+    segments: dict[str, str] = {}
+    current_name: str | None = None
+    current_lines: list[str] = []
+    for line in sim_output.splitlines():
+        if line.startswith(MARKER_PREFIX):
+            if current_name is not None:
+                segments[current_name] = "\n".join(current_lines)
+            current_name = line[len(MARKER_PREFIX):].strip()
+            current_lines = []
+        elif current_name is not None:
+            current_lines.append(line)
+    if current_name is not None:
+        segments[current_name] = "\n".join(current_lines)
+    return segments
 
 
 def parse_truth_table(sim_output: str, inputs: list[Port], outputs: list[Port]) -> TruthTable:
