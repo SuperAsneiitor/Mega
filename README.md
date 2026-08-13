@@ -2,6 +2,8 @@
 
 为组合逻辑 MegaCell 自动生成 Liberty (.lib) 模板。
 
+> 使用说明见 [USERGUIDE.md](USERGUIDE.md)；本文件侧重开发与修改指南。
+
 ## 仿真路径
 
 ```
