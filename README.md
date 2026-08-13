@@ -2,12 +2,10 @@
 
 为组合逻辑 MegaCell 自动生成 Liberty (.lib) 模板。
 
-## 两条路径
-
-### A. 仿真路径
+## 仿真路径
 
 ```
-网表 → testbench → iverilog 仿真 → 真值表 → Quine-McCluskey 最小化 → .lib
+网表 → testbench → 仿真（默认 VCS，可选 iverilog） → 真值表 → Quine-McCluskey 最小化 → .lib
 ```
 
 ```bash
@@ -24,48 +22,24 @@
   "" build/sim_merged
 ```
 
-### B. 推导路径（无需仿真器）
-
-```
-前序: Liberty 文件 → stdCell 查找表 (JSON)
-推导: 网表 + 查找表 → 符号代入 → 求值 → Quine-McCluskey 最小化 → .lib
-```
-
-```bash
-# 前序准备（仅需一次）
-./run_build_lib.sh <lib_dir> <output.json> [glob]
-
-# 推导
-./run_derive.sh <netlist> <cell_lib.json> [func_override.json] [top] [work_dir]
-
-# 完整示例
-./run_build_lib.sh demo/input/asap7sc7p5t/LIB/NLDM_d demo/cell_lib/asap7_rvt_tt.json '*RVT_TT*.lib'
-./run_derive.sh demo/input/megacell_simple.v demo/cell_lib/asap7_rvt_tt.json demo/cell_lib/stdcell_funcs.json MegaCell_simple
-```
-
 ## 项目结构
 
 ```
 run_sim.sh                # 仿真入口
-run_derive.sh             # 推导入口
-run_build_lib.sh          # 构建查找表入口
 src/
-├── megacell_flow.py      # Python 主入口 (sim/derive/build-lib 子命令)
+├── megacell_flow.py      # Python 主入口 (sim 子命令)
 ├── parsers/              # 解析层
 │   ├── verilog_parser.py   # Verilog 网表解析（模块/端口/实例）
 │   └── liberty_parser.py   # Liberty 文件解析（cell/pin/function）
 ├── engines/              # 引擎层
-│   ├── simulator.py        # 仿真引擎（iverilog / VCS / custom）
-│   ├── function_deriver.py # 组合推导引擎（符号代入）
+│   ├── simulator.py        # 仿真引擎（VCS / iverilog / custom）
 │   ├── logic_minimizer.py  # Quine-McCluskey 两级逻辑最小化
 │   ├── truth_table.py      # 真值表表示与解析
-│   └── cell_library.py     # stdCell 查找表缓存（JSON）
+│   └── cell_library.py     # stdCell 面积查找（--lib-dir 可选）
 └── generators/           # 生成层
-    ├── testbench_generator.py  # 穷举测试平台生成
+    ├── testbench_generator.py  # 穷举测试平台生成（合并 testbench）
     └── liberty_writer.py       # Liberty 模板生成
 demo/
-├── cell_lib/             # 预构建查找表
-├── config/               # 工艺配置
 └── input/                # 示例网表
 ```
 
@@ -74,7 +48,7 @@ demo/
 ## 生成产物
 
 - `tb_merged.v` / `merged.simv` — 合并测试平台与仿真可执行文件（所有 cell 共用，一次编译运行）
-- `dump.vcd` — 波形（iverilog 默认文件名，仅调试用，不被流程读取）
+- `dump.vcd` — 波形（iverilog 默认文件名；VCS 下为 `verilog.dump`，仅调试用，不被流程读取）
 - `<cell>.truth.csv` — 真值表
 - `<cell>.template.lib` — Liberty 模板
 - `<cell>.sim.log` — 仿真日志（仅仿真路径，含该 cell 的 header 与真值表行）
@@ -104,7 +78,7 @@ demo/
    ┌──────────┐      ┌──────────────┐      ┌─────────────┐
    │ parsers/ │      │   engines/   │      │ generators/ │
    │          │ ───► │              │ ───► │             │
-   │ .v 解析  │      │ 仿真/推导     │      │ .lib 写入   │
+   │ .v 解析  │      │ 仿真         │      │ .lib 写入   │
    │ .lib解析 │      │ 最小化       │      │ testbench   │
    └──────────┘      └──────────────┘      └─────────────┘
 ```
@@ -114,24 +88,11 @@ demo/
 megacell1.v + megacell2.v + ... + stdcell.v
   → verilog_parser.py (parse_modules, parse_instances)
     → testbench_generator.py (generate_merged_testbench)
-      → simulator.py (run_simulations → iverilog)
+      → simulator.py (run_simulations → VCS)
         → truth_table.py (split_sim_segments + parse_truth_table)
           → logic_minimizer.py (minimize_minterms, cubes_to_liberty)
             → liberty_writer.py (generate_lib_template)
               → .template.lib + .truth.csv（逐 cell）
-```
-
-数据流向（推导路径）:
-```
-megacell.v + cell_lib.json
-  → verilog_parser.py (parse_modules)
-    → function_deriver.py (derive_functions)
-      ├── parse_instance_connections (实例引脚连接)
-      ├── 拓扑排序 + 符号代入 (_substitute_expr)
-      ├── evaluate_expression (递归下降求值器)
-      └── logic_minimizer.py (minimize_minterms)
-        → liberty_writer.py (generate_lib_template)
-          → .template.lib + .truth.csv
 ```
 
 ---
@@ -140,7 +101,7 @@ megacell.v + cell_lib.json
 
 仿真链路涉及两个文件：testbench 生成器 (`src/generators/testbench_generator.py`) 和仿真后端 (`src/engines/simulator.py`)。
 
-### 1. 更换仿真器（iverilog → VCS → 自定义）
+### 1. 更换仿真器（VCS / iverilog / 自定义）
 
 仿真器选择在 `src/engines/simulator.py:188` 的 `run_simulations()` 函数中，通过 `simulator` 参数控制（`run_simulation()` 是其单 cell 兼容封装）。
 
@@ -382,68 +343,35 @@ def minimize_minterms(minterms: list[int], width: int) -> list[str]:
 
 ---
 
-## 修改推导引擎
-
-`src/engines/function_deriver.py` 实现符号代入推导。
-
-### 算法流程
-
-1. `parse_instance_connections()` — 解析所有实例的 `.PIN(NET)` 连接
-2. 构建映射图 `net_exprs` — 线网名 → 符号表达式字符串
-3. 迭代推导 — 当实例的输入线网全部就绪时，代入得到输出线网表达式
-4. `evaluate_expression()` — 递归下降求值器，在所有输入组合上求值
-5. 调用 `minimize_minterms()` → Liberty 表达式
-
-### 修改点
-
-- **表达式求值器**: `_tokenize()` + `_parse_or/and/factor()` 实现递归下降。支持 `!` / `*` / `+` / `()` 语法，与 Liberty 格式一致。要增加运算符（如 `^` XOR），修改 `_parse_or()` 或添加新层级。
-- **代入策略**: `_substitute_expr()` 用占位符两步替换，避免变量名冲突。如果要优化表达式膨胀，可以在此函数中插入简化步骤。
-- **循环检测**: 第 306 行，如果迭代后仍有未推导实例，抛出异常。可改为更细粒度的诊断。
-
----
-
 ## 测试
 
 ```bash
-# 1. 推导路径（最常用）
-./run_derive.sh demo/input/megacell_simple.v \
-    demo/cell_lib/asap7_rvt_tt.json \
-    demo/cell_lib/stdcell_funcs.json \
-    MegaCell_simple build/test_derive
-
-# 2. 仿真路径（需要 stdCell Verilog 文件）
+# 1. 仿真路径（需要 stdCell Verilog 文件）
 ./run_sim.sh demo/input/megacell_simple.v \
     "demo/input/asap7sc7p5t/Verilog/asap7sc7p5t_SIMPLE_RVT_TT_201020.v demo/input/asap7sc7p5t/Verilog/asap7sc7p5t_INVBUF_RVT_TT_201020.v" \
     MegaCell_simple build/test_sim
 
-# 2b. 仿真路径（多个 MegaCell 合并为一个 testbench，一次仿真输出全部结果）
+# 2. 仿真路径（多个 MegaCell 合并为一个 testbench，一次仿真输出全部结果）
 ./run_sim.sh "demo/input/megacell_simple.v demo/input/megacell_mimo.v" \
     "demo/input/asap7sc7p5t/Verilog/asap7sc7p5t_SIMPLE_RVT_TT_201020.v demo/input/asap7sc7p5t/Verilog/asap7sc7p5t_INVBUF_RVT_TT_201020.v" \
     "" build/test_sim_merged
 
-# 3. 验证两条路径一致性
-diff build/test_derive/MegaCell_simple.truth.csv build/test_sim/MegaCell_simple.truth.csv
-
-# 4. 直接调 Python
-python3 src/megacell_flow.py derive demo/input/megacell_simple.v \
-    --cell-lib demo/cell_lib/asap7_rvt_tt.json \
-    --func-override demo/cell_lib/stdcell_funcs.json \
+# 3. 直接调 Python（多 netlist 合并）
+python3 src/megacell_flow.py sim demo/input/megacell_simple.v demo/input/megacell_mimo.v \
+    --stdcell-list "demo/input/asap7sc7p5t/Verilog/asap7sc7p5t_SIMPLE_RVT_TT_201020.v" \
     --work-dir build/my_test
 ```
 
 ### 测试要点
 
-- 推导和仿真路径的真值表必须完全一致（穷举验证）
 - 最小化表达式在所有 2^N 输入组合上求值，必须与真值表一致
 - timing_sense 的 unateness 标注必须正确（可对照真值表手动验证关键 pin）
 
 ---
 
-## 配置参考
+## 示例网表
 
 | 文件 | 用途 |
 |------|------|
-| `demo/cell_lib/asap7_rvt_tt.json` | 预构建的 stdCell 查找表（area + function + pin direction） |
-| `demo/cell_lib/stdcell_funcs.json` | 手动覆写 stdCell function（弥补 NLDM Liberty 的 function 字段不准确） |
-| `demo/config/asap7_rvt_tt.env` | 工艺 corner 环境变量 |
 | `demo/input/megacell_simple.v` | 示例 MegaCell 网表（4 输入 2 输出，6 个 stdCell 实例） |
+| `demo/input/megacell_mimo.v` | 多输入多输出 MegaCell（5 输入 3 输出，验证 pin_info.json） |

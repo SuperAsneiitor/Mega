@@ -3,8 +3,8 @@
 
 Supported backends:
 
-- ``iverilog`` — Icarus Verilog (default)
-- ``vcs`` — Synopsys VCS
+- ``vcs`` — Synopsys VCS (default)
+- ``iverilog`` — Icarus Verilog
 - ``custom`` — user-supplied command templates
 """
 
@@ -158,9 +158,10 @@ def _run_vcs(
     vcs_bin: str,
 ) -> str:
     sources = [str(p) for p in stdcell_verilog] + [str(p) for p in netlists] + [str(tb_path)]
-    compile_cmd = [vcs_bin, "-full64", "-sverilog", *sources, "-o", str(sim_path)]
+    # -licqueue: 无可用 license 时排队等待（编译与运行两阶段都需要）
+    compile_cmd = [vcs_bin, "-full64", "-sverilog", "-licqueue", *sources, "-o", str(sim_path)]
     subprocess.run(compile_cmd, check=True, text=True, capture_output=True)
-    result = subprocess.run([str(sim_path)], check=True, text=True, capture_output=True)
+    result = subprocess.run([str(sim_path), "-licqueue"], check=True, text=True, capture_output=True)
     return result.stdout
 
 
@@ -193,7 +194,7 @@ def run_simulations(
     *,
     delay: int = 1,
     max_vectors: int = 1_000_000,
-    simulator: str = "iverilog",
+    simulator: str = "vcs",
     iverilog_bin: str = "iverilog",
     vvp_bin: str = "vvp",
     vcs_bin: str = "vcs",
@@ -237,7 +238,7 @@ def run_simulation(
     *,
     delay: int = 1,
     max_vectors: int = 1_000_000,
-    simulator: str = "iverilog",
+    simulator: str = "vcs",
     iverilog_bin: str = "iverilog",
     vvp_bin: str = "vvp",
     vcs_bin: str = "vcs",

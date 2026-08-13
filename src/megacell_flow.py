@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""MegaCell Flow — 两条路径从网表到 Liberty 模板.
+"""MegaCell Flow — 仿真路径从网表到 Liberty 模板.
 
-路径 A（仿真）:  网表 → testbench → iverilog 仿真 → 真值表 → 最小化 → .lib
-路径 B（推导）:  网表 + stdCell 查找表 → 符号代入 → 求值 → 最小化 → .lib
+仿真路径:  网表 → testbench → iverilog 仿真 → 真值表 → 最小化 → .lib
 
 子命令:
-    sim        仿真路径
-    derive     推导路径（需先 build-lib）
-    build-lib  构建 stdCell 查找表（前序准备）
+    sim        仿真路径（多个 netlist 合并为一个 testbench，一次仿真输出全部结果）
 """
 
 from __future__ import annotations
@@ -28,12 +25,7 @@ from engines.truth_table import (
     parse_truth_table, split_sim_segments, write_truth_table_csv, TruthTable,
 )
 from engines.logic_minimizer import functions_from_truth_table, timing_sense, unaffected_outputs
-from engines.cell_library import (
-    build_cell_library, load_cell_library,
-    lookup_cell_area, save_cell_library,
-)
-from engines.function_deriver import derive_functions, derive_truth_table
-from parsers.liberty_parser import resolve_liberty_files
+from engines.cell_library import build_cell_library, lookup_cell_area
 from generators.liberty_writer import generate_lib_template
 
 
@@ -122,19 +114,6 @@ def _write_pin_info(work_dir: Path, cell_name: str, inputs: list[str],
 
 
 # ====================================================================
-# 子命令: build-lib
-# ====================================================================
-
-def cmd_build_lib(args: argparse.Namespace) -> None:
-    lib_paths = resolve_liberty_files([], args.lib_dir, args.glob)
-    if not lib_paths:
-        raise SystemExit("错误: 未匹配到 Liberty 文件。")
-    cell_lib = build_cell_library(lib_paths)
-    save_cell_library(cell_lib, args.output)
-    print(f"查找表已保存: {args.output} ({len(cell_lib)} 个 cell)")
-
-
-# ====================================================================
 # 子命令: sim
 # ====================================================================
 
@@ -157,10 +136,10 @@ def cmd_sim(args: argparse.Namespace) -> None:
     if dupes:
         raise SystemExit(f"错误: 多个 netlist 定义了相同的顶层模块名: {', '.join(dupes)}")
 
-    # 3. 合并仿真: 一个 testbench，一次编译运行，一次输出全部结果
+    # 3. 合并仿真: 一个 testbench，一次编译运行，一次输出全部结果（默认 VCS）
     sim_out = run_simulations(
         modules=[cell[0] for cell in cells], netlists=args.netlist,
-        stdcell_verilog=args.stdcell_list, work_dir=args.work_dir, simulator="iverilog",
+        stdcell_verilog=args.stdcell_list, work_dir=args.work_dir,
     )
 
     # 4. 面积库只构建一次（可选）
@@ -208,63 +187,6 @@ def cmd_sim(args: argparse.Namespace) -> None:
 
 
 # ====================================================================
-# 子命令: derive
-# ====================================================================
-
-def cmd_derive(args: argparse.Namespace) -> None:
-    module, inputs, outputs, cell_names = _parse_top(args.netlist, args.top)
-
-    # 1. 加载查找表
-    cell_lib = load_cell_library(args.cell_lib)
-
-    # 2. 可选函数覆写
-    if args.func_override:
-        override = json.loads(args.func_override.read_text())
-        for name, funcs in override.get("cells", {}).items():
-            if name in cell_lib:
-                cell_lib[name].functions.update(funcs)
-
-    # 3. 推导
-    functions = derive_functions(
-        netlist_text=args.netlist.read_text(),
-        top_module=module.name,
-        inputs=inputs, outputs=outputs, cell_lib=cell_lib,
-    )
-    table = derive_truth_table(
-        netlist_text=args.netlist.read_text(),
-        top_module=module.name,
-        inputs=inputs, outputs=outputs, cell_lib=cell_lib,
-    )
-
-    # 4. 面积
-    cell_area = sum(lookup_cell_area(cell_lib, c) for c in cell_names)
-
-    in_names = [p.name for p in inputs]
-    out_names = [p.name for p in outputs]
-    out = _write_outputs(args.work_dir, module.name, in_names, out_names,
-                         functions, table, cell_area)
-
-    print(f"Top        : {module.name}")
-    print(f"输入位宽   : {vector_width(inputs)}")
-    print(f"查找表     : {args.cell_lib}")
-    print(f"真值表     : {args.work_dir / f'{module.name}.truth.csv'}")
-    print(f"Liberty    : {out}")
-    for name, func in functions.items():
-        print(f"  {name} = {func}")
-
-    # 5. Pin info JSON + 输入-输出独立性分析
-    pin_info_path, pin_info = _write_pin_info(
-        args.work_dir, module.name, in_names, out_names, functions, table)
-    print(f"\nPin Info   : {pin_info_path}")
-    print(f"输入 pin 不影响输出 pin 的关系:")
-    for in_name, out_list in pin_info["input_unaffected_outputs"].items():
-        if out_list:
-            print(f"  {in_name} 不影响: {', '.join(out_list)}")
-        else:
-            print(f"  {in_name} 影响所有输出")
-
-
-# ====================================================================
 # 主入口
 # ====================================================================
 
@@ -285,32 +207,10 @@ def main() -> None:
     p_sim.add_argument("--work-dir", type=Path, default=Path("build/sim"),
                        help="输出目录（默认 build/sim）")
 
-    # ---- derive -------------------------------------------------------
-    p_derive = sub.add_parser("derive", help="推导路径: 查找表 + 网表 → 符号代入 → .lib")
-    p_derive.add_argument("netlist", type=Path, help="MegaCell 门级网表 (.v)")
-    p_derive.add_argument("--cell-lib", type=Path, required=True,
-                          help="stdCell 查找表 JSON（由 build-lib 生成）")
-    p_derive.add_argument("--func-override", type=Path,
-                          help="标准单元函数覆写 JSON（可选）")
-    p_derive.add_argument("--top", help="顶层模块名（自动检测）")
-    p_derive.add_argument("--work-dir", type=Path, default=Path("build/derive"),
-                          help="输出目录（默认 build/derive）")
-
-    # ---- build-lib ----------------------------------------------------
-    p_build = sub.add_parser("build-lib", help="构建 stdCell 查找表（前序准备）")
-    p_build.add_argument("lib_dir", type=Path, help="标准单元 Liberty 目录")
-    p_build.add_argument("-o", "--output", type=Path, required=True,
-                         help="输出 JSON 路径")
-    p_build.add_argument("--glob", default="*.lib", help="Liberty 匹配模式")
-
     args = parser.parse_args()
 
     if args.command == "sim":
         cmd_sim(args)
-    elif args.command == "derive":
-        cmd_derive(args)
-    elif args.command == "build-lib":
-        cmd_build_lib(args)
 
 
 if __name__ == "__main__":
